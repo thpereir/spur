@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -8,11 +9,14 @@ use anyhow::{bail, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use spur_core::block_file::BlockFile;
 use spur_core::fabric::{FabricManifest, FabricView};
+use spur_core::topology::{Topology, TopologyFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TopologyFormat {
     Json,
     Block,
+    /// A Slurm topology.yaml or topology.conf, as `[topology] file` loads it
+    Slurm,
 }
 
 #[derive(Debug, Subcommand)]
@@ -28,6 +32,9 @@ pub enum TopologyCommand {
         format: TopologyFormat,
     },
     /// Validate a candidate document against current controller inventory
+    ///
+    /// With `--format slurm`, parse a topology.yaml or topology.conf and list
+    /// node names the controller does not know.
     Validate {
         file: PathBuf,
         #[arg(long, value_enum, default_value = "json")]
@@ -51,6 +58,16 @@ fn read_manifest(path: &Path) -> Result<FabricManifest> {
 }
 
 pub async fn run(controller: &str, command: TopologyCommand) -> Result<()> {
+    match &command {
+        TopologyCommand::Validate {
+            file,
+            format: TopologyFormat::Slurm,
+        } => return validate_slurm_file(controller, file).await,
+        TopologyCommand::Export {
+            format: TopologyFormat::Slurm,
+        } => bail!("export supports --format json or block"),
+        _ => {}
+    }
     let manifest = match &command {
         TopologyCommand::Validate {
             file,
@@ -132,6 +149,13 @@ pub async fn run(controller: &str, command: TopologyCommand) -> Result<()> {
             println!("Valid: {declared} declared blocks resolve against live inventory; {} declarations ignored in favor of discovery. Validation does not install this file or verify fabric connectivity.", view.notices.len());
         }
         TopologyCommand::Validate {
+            format: TopologyFormat::Slurm,
+            ..
+        }
+        | TopologyCommand::Export {
+            format: TopologyFormat::Slurm,
+        } => unreachable!("handled before connecting"),
+        TopologyCommand::Validate {
             format: TopologyFormat::Json,
             ..
         } => {
@@ -141,6 +165,74 @@ pub async fn run(controller: &str, command: TopologyCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn validate_slurm_file(controller: &str, path: &Path) -> Result<()> {
+    let file = TopologyFile::read(path).map_err(anyhow::Error::msg)?;
+    let channel = crate::authclient::connect(controller)
+        .await
+        .context("failed to connect to spurctld")?;
+    let mut client = spur_proto::controller_client(channel);
+    let mut request = tonic::Request::new(spur_proto::proto::GetNodesRequest::default());
+    request.set_timeout(std::time::Duration::from_secs(30));
+    let known: BTreeSet<String> = client
+        .get_nodes(request)
+        .await
+        .context("failed to get nodes")?
+        .into_inner()
+        .nodes
+        .into_iter()
+        .map(|node| node.name)
+        .collect();
+    print!("{}", format_slurm_validation(&file, &known));
+    Ok(())
+}
+
+/// Unknown nodes are reported, not rejected: nodes may register after the
+/// file is installed.
+fn format_slurm_validation(file: &TopologyFile, known: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for warning in &file.warnings {
+        out.push_str(&format!("Warning: {warning}\n"));
+    }
+    for topology in &file.topologies {
+        let (kind, units, nodes) = match &topology.topology {
+            Topology::Tree(tree) => (
+                "tree",
+                tree.switches.len(),
+                tree.node_switch.keys().collect(),
+            ),
+            Topology::Block(block) => (
+                "block",
+                block.order.len(),
+                block.tree.node_switch.keys().collect(),
+            ),
+            Topology::Flat => ("flat", 0, Vec::new()),
+        };
+        let mut unknown: Vec<&String> = nodes.into_iter().filter(|n| !known.contains(*n)).collect();
+        unknown.sort();
+        out.push_str(&format!(
+            "TopologyName={} Type={kind} Default={} Units={units}\n",
+            topology.name,
+            if topology.cluster_default {
+                "yes"
+            } else {
+                "no"
+            },
+        ));
+        if !unknown.is_empty() {
+            let unknown: Vec<String> = unknown.into_iter().cloned().collect();
+            out.push_str(&format!(
+                "  UnknownNodes={}\n",
+                spur_core::hostlist::compress(&unknown)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "Valid: revision {}. Validation does not install this file.\n",
+        &file.revision[..12]
+    ));
+    out
 }
 
 /// GPUs on nodes outside every block, such as plain GPU nodes, do not block an export.
@@ -284,6 +376,56 @@ mod tests {
     use super::*;
     use clap::Parser;
     use spur_core::fabric::{FabricBlock, FabricBlockKey, FabricDeviceKey, FabricMember};
+
+    #[test]
+    fn slurm_validation_lists_topologies_and_unknown_nodes() {
+        let file = TopologyFile::parse_yaml(
+            "- topology: ib\n  cluster_default: true\n  tree:\n    switches:\n      - switch: leaf\n        nodes: n[1-3]\n\
+             - topology: flat\n  flat:\n    alpha_step_rank: true\n",
+        )
+        .unwrap();
+        let known = BTreeSet::from(["n1".to_string()]);
+        let out = format_slurm_validation(&file, &known);
+        assert!(
+            out.contains("Warning: topology \"flat\": alpha_step_rank"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TopologyName=ib Type=tree Default=yes Units=1\n  UnknownNodes=n[2-3]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TopologyName=flat Type=flat Default=no Units=0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("Valid: revision {}", &file.revision[..12])),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn parses_slurm_topology_validate() {
+        use crate::scontrol::{ScontrolArgs, ScontrolCommand};
+        let parsed = ScontrolArgs::try_parse_from([
+            "scontrol",
+            "topology",
+            "validate",
+            "--format",
+            "slurm",
+            "/etc/spur/topology.yaml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            ScontrolCommand::Topology {
+                command: TopologyCommand::Validate {
+                    format: TopologyFormat::Slurm,
+                    ..
+                }
+            }
+        ));
+    }
 
     #[test]
     fn parses_topology_commands() {
