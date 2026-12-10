@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.18.0](https://github.com/ROCm/spur/compare/v0.17.0...v0.18.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **accounting:** select sacct history by window overlap as in Slurm ([#1409](https://github.com/ROCm/spur/issues/1409))
+
+### Features
+
+* **spur-core:** parse slurm topology.yaml and topology.conf ([#1436](https://github.com/ROCm/spur/issues/1436)) ([736edea](https://github.com/ROCm/spur/commit/736edea370c823a7363c03a63aa747067ac08fd4))
+
+
+### Bug Fixes
+
+* **accounting:** select sacct history by window overlap as in Slurm ([#1409](https://github.com/ROCm/spur/issues/1409)) ([1738e90](https://github.com/ROCm/spur/commit/1738e90c6468eeecf3256d62e7c17e530fddbaac))
+
 ## [0.17.0](https://github.com/ROCm/spur/compare/v0.16.0...v0.17.0) (2026-12-09)
 
 
