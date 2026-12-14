@@ -402,10 +402,14 @@ pub fn step_rootfs_base(job_id: u32, step_id: u32) -> String {
     format!("step_{job_id}_{step_id}")
 }
 
+/// `remap_owner` is the job's `(uid, gid)` under `--container-remap-root`: the image is
+/// extracted (never overlaid) and its files are owned by the job user, who is root in the
+/// container's user namespace, as with enroot/pyxis.
 pub fn setup_rootfs(
     image_path: &Path,
     base: &str,
     name: Option<&str>,
+    remap_owner: Option<(u32, u32)>,
 ) -> anyhow::Result<(PathBuf, RootfsMode)> {
     let cdir = container_dir();
     let base_dir = if let Some(name) = name {
@@ -417,11 +421,14 @@ pub fn setup_rootfs(
     // If named container already exists, reuse it
     if base_dir.exists() && name.is_some() {
         debug!(path = %base_dir.display(), "reusing named container");
+        if let Some(owner) = remap_owner {
+            own_rootfs(&base_dir, owner)?;
+        }
         return Ok((base_dir, RootfsMode::Extracted));
     }
 
     // Try overlayfs mount first (unnamed containers only, requires root)
-    if name.is_none() && nix::unistd::geteuid().is_root() {
+    if name.is_none() && remap_owner.is_none() && nix::unistd::geteuid().is_root() {
         if let Ok(merged) = setup_rootfs_overlay(image_path, &base_dir) {
             return Ok((merged, RootfsMode::Overlay));
         }
@@ -430,7 +437,27 @@ pub fn setup_rootfs(
 
     // Fallback: extract with unsquashfs
     setup_rootfs_extract(image_path, &base_dir)?;
+    if let Some(owner) = remap_owner {
+        own_rootfs(&base_dir, owner)?;
+    }
     Ok((base_dir, RootfsMode::Extracted))
+}
+
+/// Give an extracted rootfs to the job user, unless it already belongs to them.
+fn own_rootfs(rootfs: &Path, (uid, gid): (u32, u32)) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::symlink_metadata(rootfs)?.uid() == uid {
+        return Ok(());
+    }
+    let status = std::process::Command::new("chown")
+        .args(["-R", "-h", &format!("{uid}:{gid}")])
+        .arg(rootfs)
+        .status()
+        .context("run chown on the container rootfs")?;
+    if !status.success() {
+        bail!("chown of the container rootfs to {uid}:{gid} failed ({status})");
+    }
+    Ok(())
 }
 
 /// Mount squashfs image read-only, then layer a tmpfs overlay on top.
@@ -1458,6 +1485,18 @@ fn setup_user_namespace(uid: u32, gid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `--container-remap-root` under a root-run agent. Called after the rootfs is mounted and
+/// privileges are dropped: a new user namespace maps the job user (and only it) to root, so
+/// the job is root over the files it owns and gains no host privilege. An unprivileged
+/// process may always map its own uid, so this needs no capability in the host namespace.
+fn enter_remapped_root(uid: u32, gid: u32) -> anyhow::Result<()> {
+    nix::sched::unshare(CloneFlags::CLONE_NEWUSER).context("unshare(CLONE_NEWUSER)")?;
+    std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).context("write uid_map")?;
+    std::fs::write("/proc/self/setgroups", "deny").context("write setgroups deny")?;
+    std::fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).context("write gid_map")?;
+    Ok(())
+}
+
 /// Make all mounts private so pivot_root works and mount/unmount events
 /// don't propagate between the container and host.
 fn set_mount_propagation_private() -> anyhow::Result<()> {
@@ -1558,6 +1597,9 @@ pub fn container_init(
 
     if is_root {
         drop_privileges(config.uid, config.gid, &supplementary_gids)?;
+        if config.remap_root && config.uid != 0 {
+            enter_remapped_root(config.uid, config.gid)?;
+        }
     }
 
     let mut hook_env = hook_env;

@@ -4561,9 +4561,13 @@ fn build_container_launch(
     let image_path =
         crate::container::resolve_image(&req.image, req.resolve_user.as_deref(), Some(req.uid))
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
-    let (rootfs, rootfs_mode) =
-        crate::container::setup_rootfs(&image_path, &req.rootfs_base, cfg.name.as_deref())
-            .map_err(|e| Status::internal(format!("container setup failed: {e}")))?;
+    let (rootfs, rootfs_mode) = crate::container::setup_rootfs(
+        &image_path,
+        &req.rootfs_base,
+        cfg.name.as_deref(),
+        cfg.remap_root.then_some((cfg.uid, cfg.gid)),
+    )
+    .map_err(|e| Status::internal(format!("container setup failed: {e}")))?;
 
     Ok((
         executor::ContainerLaunchConfig::new(cfg, rootfs),
@@ -8233,6 +8237,7 @@ impl SlurmAgent for AgentService {
                 &image_path,
                 &crate::container::job_rootfs_base(job_id),
                 cfg.name.as_deref(),
+                cfg.remap_root.then_some((cfg.uid, cfg.gid)),
             )
             .map_err(|e| Status::internal(format!("container setup failed: {}", e)))?;
 
@@ -10775,6 +10780,9 @@ impl SlurmAgent for AgentService {
                 &image_path,
                 &step_base,
                 container_cfg.name.as_deref(),
+                container_cfg
+                    .remap_root
+                    .then_some((container_cfg.uid, container_cfg.gid)),
             )
             .map_err(|e| Status::internal(format!("step container setup failed: {e}")))?;
             // Tear the rootfs down on any exit from here on. The pid is set
