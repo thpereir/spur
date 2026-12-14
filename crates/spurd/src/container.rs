@@ -1494,7 +1494,12 @@ fn setup_user_namespace(uid: u32, gid: u32) -> anyhow::Result<()> {
 /// helper that stays root in the host namespace: an unprivileged process creating its own user
 /// namespace is refused on hosts that restrict that (Ubuntu 24.04's default
 /// `kernel.apparmor_restrict_unprivileged_userns = 1`).
-fn enter_remapped_root(uid: u32, gid: u32, supplementary_gids: &[u32]) -> anyhow::Result<()> {
+fn enter_remapped_root(
+    uid: u32,
+    gid: u32,
+    supplementary_gids: &[u32],
+    sub_ids: &SubordinateIds,
+) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     let gids: Vec<nix::unistd::Gid> = supplementary_gids
         .iter()
@@ -1520,7 +1525,7 @@ fn enter_remapped_root(uid: u32, gid: u32, supplementary_gids: &[u32]) -> anyhow
             let mut created = [0u8; 1];
             let written = helper_end.read_exact(&mut created).is_ok()
                 && created[0] == 1
-                && write_id_maps(target, uid, gid).is_ok();
+                && write_id_maps(target, uid, gid, sub_ids).is_ok();
             let _ = helper_end.write_all(&[u8::from(written)]);
             // SAFETY: _exit skips the parent's atexit handlers and buffered state.
             unsafe { libc::_exit(0) }
@@ -1545,9 +1550,61 @@ fn enter_remapped_root(uid: u32, gid: u32, supplementary_gids: &[u32]) -> anyhow
     Ok(())
 }
 
-fn write_id_maps(pid: nix::unistd::Pid, uid: u32, gid: u32) -> std::io::Result<()> {
-    std::fs::write(format!("/proc/{pid}/uid_map"), format!("0 {uid} 1\n"))?;
-    std::fs::write(format!("/proc/{pid}/gid_map"), format!("0 {gid} 1\n"))
+/// The job user's subordinate uid/gid ranges (`/etc/subuid`, `/etc/subgid`): `(first, count)`.
+/// Mapped as ids 1.. in the remapped namespace, as rootless podman does, so tools that switch
+/// to a system user (sudo reads sudoers as uid 1) work. Read on the host, before pivot_root.
+#[derive(Debug, Default, PartialEq)]
+pub struct SubordinateIds {
+    uids: Option<(u32, u32)>,
+    gids: Option<(u32, u32)>,
+}
+
+fn subordinate_ids(uid: u32) -> SubordinateIds {
+    let Some(user) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()
+        .flatten()
+    else {
+        return SubordinateIds::default();
+    };
+    let read = |path: &str| {
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        subordinate_range(&content, &user.name, uid)
+    };
+    SubordinateIds {
+        uids: read("/etc/subuid"),
+        gids: read("/etc/subgid"),
+    }
+}
+
+/// The first `name:first:count` (or `uid:first:count`) entry of a subuid/subgid file.
+fn subordinate_range(content: &str, name: &str, uid: u32) -> Option<(u32, u32)> {
+    content.lines().find_map(|line| {
+        let mut fields = line.trim().split(':');
+        let owner = fields.next()?;
+        if owner != name && owner.parse() != Ok(uid) {
+            return None;
+        }
+        let first = fields.next()?.parse().ok()?;
+        let count: u32 = fields.next()?.parse().ok()?;
+        (count > 0).then_some((first, count))
+    })
+}
+
+fn id_map(own: u32, sub: Option<(u32, u32)>) -> String {
+    match sub {
+        Some((first, count)) => format!("0 {own} 1\n1 {first} {count}\n"),
+        None => format!("0 {own} 1\n"),
+    }
+}
+
+fn write_id_maps(
+    pid: nix::unistd::Pid,
+    uid: u32,
+    gid: u32,
+    sub_ids: &SubordinateIds,
+) -> std::io::Result<()> {
+    std::fs::write(format!("/proc/{pid}/uid_map"), id_map(uid, sub_ids.uids))?;
+    std::fs::write(format!("/proc/{pid}/gid_map"), id_map(gid, sub_ids.gids))
 }
 
 /// Make all mounts private so pivot_root works and mount/unmount events
@@ -1607,6 +1664,12 @@ pub fn container_init(
     rootfs: &Path,
 ) -> anyhow::Result<HashMap<String, String>> {
     let is_root = nix::unistd::geteuid().is_root();
+    // Read while the host's /etc/subuid and /etc/subgid are still visible.
+    let sub_ids = if is_root && config.remap_root {
+        subordinate_ids(config.uid)
+    } else {
+        SubordinateIds::default()
+    };
 
     // Resolve supplementary GIDs while host /etc/group is still accessible.
     let mut supplementary_gids = resolve_supplementary_gids(config.uid, config.gid);
@@ -1649,7 +1712,7 @@ pub fn container_init(
     pivot_into_rootfs(rootfs, workdir)?;
 
     if is_root && config.remap_root && config.uid != 0 {
-        enter_remapped_root(config.uid, config.gid, &supplementary_gids)?;
+        enter_remapped_root(config.uid, config.gid, &supplementary_gids, &sub_ids)?;
     } else if is_root {
         drop_privileges(config.uid, config.gid, &supplementary_gids)?;
     }
@@ -1665,6 +1728,16 @@ pub fn container_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subordinate_ranges_are_mapped_after_the_job_user() {
+        let file = "# comment\nalice:200000:65536\nsky:100000:65536\n1001:300000:10\n";
+        assert_eq!(subordinate_range(file, "sky", 1000), Some((100000, 65536)));
+        assert_eq!(subordinate_range(file, "bob", 1001), Some((300000, 10)));
+        assert_eq!(subordinate_range(file, "carol", 1002), None);
+        assert_eq!(id_map(1000, Some((100000, 65536))), "0 1000 1\n1 100000 65536\n");
+        assert_eq!(id_map(1000, None), "0 1000 1\n");
+    }
 
     #[test]
     fn an_entry_script_lands_where_the_container_runs_it() {
