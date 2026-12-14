@@ -1485,22 +1485,61 @@ fn setup_user_namespace(uid: u32, gid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--container-remap-root` under a root-run agent. Called after the rootfs is mounted and
-/// privileges are dropped: a new user namespace maps the job user (and only it) to root, so
-/// the job is root over the files it owns and gains no host privilege. An unprivileged
-/// process may always map its own uid, so this needs no capability in the host namespace.
-fn enter_remapped_root(uid: u32, gid: u32) -> anyhow::Result<()> {
-    // The uid change in drop_privileges made the process non-dumpable, which leaves its
-    // /proc/self files owned by root and the id maps unwritable. Restore it first.
-    // SAFETY: prctl(PR_SET_DUMPABLE) only changes this process's dumpable flag.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
-        bail!("prctl(PR_SET_DUMPABLE): {}", std::io::Error::last_os_error());
+/// `--container-remap-root` under a root-run agent, called after the rootfs is mounted and
+/// pivoted into, in place of the privilege drop. The job enters a new user namespace that maps
+/// the job user (and only it) to root, so it is root over the files it owns and gains no host
+/// privilege, as with enroot/pyxis.
+///
+/// The namespace is created while still root, and the id maps are written by a short-lived
+/// helper that stays root in the host namespace: an unprivileged process creating its own user
+/// namespace is refused on hosts that restrict that (Ubuntu 24.04's default
+/// `kernel.apparmor_restrict_unprivileged_userns = 1`).
+fn enter_remapped_root(uid: u32, gid: u32, supplementary_gids: &[u32]) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let gids: Vec<nix::unistd::Gid> = supplementary_gids
+        .iter()
+        .map(|g| nix::unistd::Gid::from_raw(*g))
+        .collect();
+    nix::unistd::setgroups(&gids).context("setgroups")?;
+
+    let target = nix::unistd::getpid();
+    let (mut job_end, mut helper_end) =
+        std::os::unix::net::UnixStream::pair().context("socketpair for the id-map helper")?;
+    // SAFETY: container setup runs single-threaded in the forked container process.
+    match unsafe { nix::unistd::fork() }.context("fork the id-map helper")? {
+        nix::unistd::ForkResult::Child => {
+            drop(job_end);
+            let mut created = [0u8; 1];
+            let written = helper_end.read_exact(&mut created).is_ok()
+                && created[0] == 1
+                && write_id_maps(target, uid, gid).is_ok();
+            let _ = helper_end.write_all(&[u8::from(written)]);
+            // SAFETY: _exit skips the parent's atexit handlers and buffered state.
+            unsafe { libc::_exit(0) }
+        }
+        nix::unistd::ForkResult::Parent { child } => {
+            drop(helper_end);
+            let unshared = nix::sched::unshare(CloneFlags::CLONE_NEWUSER);
+            let _ = job_end.write_all(&[u8::from(unshared.is_ok())]);
+            let mut written = [0u8; 1];
+            let reply = job_end.read_exact(&mut written);
+            let _ = nix::sys::wait::waitpid(child, None);
+            unshared.context("unshare(CLONE_NEWUSER)")?;
+            if reply.is_err() || written[0] != 1 {
+                bail!("writing the remapped root's uid/gid maps failed");
+            }
+        }
     }
-    nix::sched::unshare(CloneFlags::CLONE_NEWUSER).context("unshare(CLONE_NEWUSER)")?;
-    std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).context("write uid_map")?;
-    std::fs::write("/proc/self/setgroups", "deny").context("write setgroups deny")?;
-    std::fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).context("write gid_map")?;
+    let root_gid = nix::unistd::Gid::from_raw(0);
+    let root_uid = nix::unistd::Uid::from_raw(0);
+    nix::unistd::setresgid(root_gid, root_gid, root_gid).context("setresgid(0) in user ns")?;
+    nix::unistd::setresuid(root_uid, root_uid, root_uid).context("setresuid(0) in user ns")?;
     Ok(())
+}
+
+fn write_id_maps(pid: nix::unistd::Pid, uid: u32, gid: u32) -> std::io::Result<()> {
+    std::fs::write(format!("/proc/{pid}/uid_map"), format!("0 {uid} 1\n"))?;
+    std::fs::write(format!("/proc/{pid}/gid_map"), format!("0 {gid} 1\n"))
 }
 
 /// Make all mounts private so pivot_root works and mount/unmount events
@@ -1601,11 +1640,10 @@ pub fn container_init(
     let workdir = config.workdir.as_deref().unwrap_or("/tmp");
     pivot_into_rootfs(rootfs, workdir)?;
 
-    if is_root {
+    if is_root && config.remap_root && config.uid != 0 {
+        enter_remapped_root(config.uid, config.gid, &supplementary_gids)?;
+    } else if is_root {
         drop_privileges(config.uid, config.gid, &supplementary_gids)?;
-        if config.remap_root && config.uid != 0 {
-            enter_remapped_root(config.uid, config.gid)?;
-        }
     }
 
     let mut hook_env = hook_env;
