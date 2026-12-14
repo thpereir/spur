@@ -1735,7 +1735,10 @@ mod tests {
         assert_eq!(subordinate_range(file, "sky", 1000), Some((100000, 65536)));
         assert_eq!(subordinate_range(file, "bob", 1001), Some((300000, 10)));
         assert_eq!(subordinate_range(file, "carol", 1002), None);
-        assert_eq!(id_map(1000, Some((100000, 65536))), "0 1000 1\n1 100000 65536\n");
+        assert_eq!(
+            id_map(1000, Some((100000, 65536))),
+            "0 1000 1\n1 100000 65536\n"
+        );
         assert_eq!(id_map(1000, None), "0 1000 1\n");
     }
 
