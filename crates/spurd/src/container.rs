@@ -1501,6 +1501,14 @@ fn enter_remapped_root(uid: u32, gid: u32, supplementary_gids: &[u32]) -> anyhow
         .map(|g| nix::unistd::Gid::from_raw(*g))
         .collect();
     nix::unistd::setgroups(&gids).context("setgroups")?;
+    // The /run tmpfs was mounted by host root; hand it to the job user, who is root inside,
+    // so services that create /run/<name> (sshd, for one) can.
+    nix::unistd::chown(
+        "/run",
+        Some(nix::unistd::Uid::from_raw(uid)),
+        Some(nix::unistd::Gid::from_raw(gid)),
+    )
+    .context("chown /run to the remapped root")?;
 
     let target = nix::unistd::getpid();
     let (mut job_end, mut helper_end) =
