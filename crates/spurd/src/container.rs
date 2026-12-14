@@ -1490,6 +1490,12 @@ fn setup_user_namespace(uid: u32, gid: u32) -> anyhow::Result<()> {
 /// the job is root over the files it owns and gains no host privilege. An unprivileged
 /// process may always map its own uid, so this needs no capability in the host namespace.
 fn enter_remapped_root(uid: u32, gid: u32) -> anyhow::Result<()> {
+    // The uid change in drop_privileges made the process non-dumpable, which leaves its
+    // /proc/self files owned by root and the id maps unwritable. Restore it first.
+    // SAFETY: prctl(PR_SET_DUMPABLE) only changes this process's dumpable flag.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
+        bail!("prctl(PR_SET_DUMPABLE): {}", std::io::Error::last_os_error());
+    }
     nix::sched::unshare(CloneFlags::CLONE_NEWUSER).context("unshare(CLONE_NEWUSER)")?;
     std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).context("write uid_map")?;
     std::fs::write("/proc/self/setgroups", "deny").context("write setgroups deny")?;
